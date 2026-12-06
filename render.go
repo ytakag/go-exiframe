@@ -31,7 +31,7 @@ func loadFaces(metrics layoutMetrics) (font.Face, font.Face, error) {
 	return truetype.NewFace(boldFont, &truetype.Options{Size: metrics.largeFontSize}), truetype.NewFace(regularFont, &truetype.Options{Size: metrics.smallFontSize}), nil
 }
 
-func renderImage(cfg Config, inputPath, outputPath string, meta *ExifData, exifSegment []byte) error {
+func renderImage(cfg Config, inputPath, outputPath string, meta *ExifData, exifSegment, iccProfile []byte) error {
 	source, err := imaging.Open(inputPath, imaging.AutoOrientation(true))
 	if err != nil {
 		return fmt.Errorf("open image: %w", err)
@@ -81,7 +81,7 @@ func renderImage(cfg Config, inputPath, outputPath string, meta *ExifData, exifS
 	if cfg.padRatio > 0 {
 		canvas = padToRatio(canvas, cfg.padRatio, frameColor)
 	}
-	return writeJPEG(outputPath, canvas, cfg.quality, exifSegment)
+	return writeJPEG(outputPath, canvas, cfg.quality, exifSegment, iccProfile)
 }
 
 // padToRatio expands an image to the requested width/height ratio without cropping.
@@ -101,12 +101,16 @@ func padToRatio(img image.Image, ratio float64, padColor color.Color) *image.RGB
 	return out
 }
 
-func writeJPEG(path string, img image.Image, quality int, exifSegment []byte) (result error) {
+func writeJPEG(path string, img image.Image, quality int, exifSegment, iccProfile []byte) (result error) {
 	var encoded bytes.Buffer
 	if err := jpeg.Encode(&encoded, img, &jpeg.Options{Quality: quality}); err != nil {
 		return fmt.Errorf("encode JPEG: %w", err)
 	}
 	jpegData := encoded.Bytes()
+	jpegData, err := insertICCProfile(jpegData, iccProfile)
+	if err != nil {
+		return fmt.Errorf("preserve ICC profile: %w", err)
+	}
 	if len(exifSegment) > 0 {
 		var warnings []error
 		var err error

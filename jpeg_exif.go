@@ -14,6 +14,115 @@ var (
 )
 
 var exifSignature = []byte{'E', 'x', 'i', 'f', 0, 0}
+var iccSignature = []byte{'I', 'C', 'C', '_', 'P', 'R', 'O', 'F', 'I', 'L', 'E', 0}
+
+// extractICCProfile reads and reassembles the ICC_PROFILE APP2 chunks in a JPEG.
+// The image pipeline preserves the decoded channel values, so retaining this
+// profile keeps those values associated with their original color space.
+func extractICCProfile(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read input for ICC preservation: %w", err)
+	}
+	if len(data) < 2 || data[0] != 0xff || data[1] != 0xd8 {
+		return nil, nil
+	}
+	var chunks [][]byte
+	var expected byte
+	for offset := 2; offset < len(data); {
+		if data[offset] != 0xff {
+			return nil, fmt.Errorf("invalid JPEG marker at offset %d", offset)
+		}
+		for offset < len(data) && data[offset] == 0xff {
+			offset++
+		}
+		if offset >= len(data) {
+			break
+		}
+		marker := data[offset]
+		offset++
+		if marker == 0xda || marker == 0xd9 {
+			break
+		}
+		if marker == 0x01 || marker >= 0xd0 && marker <= 0xd7 {
+			continue
+		}
+		if offset+2 > len(data) {
+			return nil, errors.New("truncated JPEG segment length")
+		}
+		length := int(binary.BigEndian.Uint16(data[offset : offset+2]))
+		if length < 2 || offset+length > len(data) {
+			return nil, errors.New("invalid JPEG segment length")
+		}
+		payload := data[offset+2 : offset+length]
+		if marker == 0xe2 && bytes.HasPrefix(payload, iccSignature) {
+			if len(payload) < len(iccSignature)+2 {
+				return nil, errors.New("truncated ICC profile segment")
+			}
+			seq, count := payload[len(iccSignature)], payload[len(iccSignature)+1]
+			if seq == 0 || count == 0 || seq > count {
+				return nil, errors.New("invalid ICC profile chunk numbering")
+			}
+			if expected != 0 && expected != count {
+				return nil, errors.New("inconsistent ICC profile chunk count")
+			}
+			expected = count
+			if int(seq) > len(chunks) {
+				chunks = append(chunks, make([][]byte, int(seq)-len(chunks))...)
+			}
+			if chunks[seq-1] != nil {
+				return nil, errors.New("duplicate ICC profile chunk")
+			}
+			chunks[seq-1] = append([]byte(nil), payload[len(iccSignature)+2:]...)
+		}
+		offset += length
+	}
+	if expected == 0 {
+		return nil, nil
+	}
+	if len(chunks) != int(expected) {
+		return nil, errors.New("incomplete ICC profile chunks")
+	}
+	var profile []byte
+	for _, chunk := range chunks {
+		if chunk == nil {
+			return nil, errors.New("incomplete ICC profile chunks")
+		}
+		profile = append(profile, chunk...)
+	}
+	return profile, nil
+}
+
+// insertICCProfile embeds an ICC profile using the JPEG APP2 chunk format.
+func insertICCProfile(jpegData, profile []byte) ([]byte, error) {
+	if len(profile) == 0 {
+		return jpegData, nil
+	}
+	if len(jpegData) < 2 || jpegData[0] != 0xff || jpegData[1] != 0xd8 {
+		return nil, errors.New("encoded output is not a JPEG")
+	}
+	const maxChunk = 65533 - 14 // ICC signature, sequence and count within the segment payload
+	count := (len(profile) + maxChunk - 1) / maxChunk
+	if count > 255 {
+		return nil, errors.New("ICC profile is too large for JPEG")
+	}
+	result := make([]byte, 0, len(jpegData)+len(profile)+count*18)
+	result = append(result, jpegData[:2]...)
+	for i, start := 0, 0; start < len(profile); i++ {
+		end := start + maxChunk
+		if end > len(profile) {
+			end = len(profile)
+		}
+		payloadLen := len(iccSignature) + 2 + end - start
+		result = append(result, 0xff, 0xe2, byte((payloadLen+2)>>8), byte(payloadLen+2))
+		result = append(result, iccSignature...)
+		result = append(result, byte(i+1), byte(count))
+		result = append(result, profile[start:end]...)
+		start = end
+	}
+	result = append(result, jpegData[2:]...)
+	return result, nil
+}
 
 // extractExifSegment returns the original APP1 segment so EXIF data, including
 // vendor-specific tags, can be copied without rebuilding the TIFF structure.

@@ -295,5 +295,9 @@ func processInput(cfg Config, inputPath, outputPath string) error {
 			return err
 		}
 	}
-	return renderImage(cfg, inputPath, outputPath, meta, exifSegment)
+	iccProfile, err := extractICCProfile(inputPath)
+	if err != nil {
+		return fmt.Errorf("preserve ICC profile: %w", err)
+	}
+	return renderImage(cfg, inputPath, outputPath, meta, exifSegment, iccProfile)
 }
